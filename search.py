@@ -11,6 +11,7 @@ import time
 from typing import Any, Dict, List, Optional, Set
 
 import config
+import progress
 import scraper
 
 _search_semaphore: Optional[asyncio.Semaphore] = None
@@ -32,6 +33,10 @@ def _truncate(text: str, limit: int = config.MAX_SNIPPET_CHARS) -> str:
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[: max(0, limit - 3)].rstrip() + "..."
+
+
+def _clean_title(title: str, fallback_url: str) -> str:
+    return _truncate(title or fallback_url, limit=110)
 
 
 def _cache_path(query: str, max_results: int, topic: str, timelimit: Optional[str]) -> Path:
@@ -93,7 +98,7 @@ def _search_tavily(
     kwargs: Dict[str, Any] = {
         "query": query,
         "max_results": max_results,
-        "search_depth": "advanced" if topic == "general" else "basic",
+        "search_depth": "basic",
     }
     if topic == "news":
         kwargs["topic"] = "news"
@@ -108,7 +113,7 @@ def _search_tavily(
             continue
         cleaned.append(
             {
-                "title": (item.get("title") or url).strip(),
+                "title": _clean_title(item.get("title") or "", url),
                 "url": url,
                 "snippet": _truncate(item.get("content") or ""),
                 "accessed": today,
@@ -130,7 +135,7 @@ def _search_ddgs(
 
     for attempt in range(2):
         try:
-            with DDGS() as ddgs:
+            with DDGS(timeout=8) as ddgs:
                 if topic == "news":
                     raw_results = ddgs.news(
                         query,
@@ -145,7 +150,7 @@ def _search_ddgs(
                         snippet = _truncate(date_prefix + (item.get("body") or ""))
                         cleaned.append(
                             {
-                                "title": (item.get("title") or url).strip(),
+                                "title": _clean_title(item.get("title") or "", url),
                                 "url": url,
                                 "snippet": snippet,
                                 "accessed": today,
@@ -163,7 +168,7 @@ def _search_ddgs(
                             continue
                         cleaned.append(
                             {
-                                "title": (item.get("title") or url).strip(),
+                                "title": _clean_title(item.get("title") or "", url),
                                 "url": url,
                                 "snippet": _truncate(item.get("body") or ""),
                                 "accessed": today,
@@ -171,8 +176,9 @@ def _search_ddgs(
                         )
             if cleaned:
                 return cleaned
-        except Exception:
+        except Exception as exc:
             if attempt == 0:
+                progress.log("search", f"ddgs retry for {query!r}: {exc}")
                 time.sleep(1.0)
                 continue
             return cleaned
@@ -193,6 +199,7 @@ def search(
     if use_cache:
         cached = _read_cache(cache_file)
         if cached is not None:
+            progress.log("search", f"{query!r} -> {len(cached)} results (cache)")
             return cached
 
     results: List[Dict[str, str]] = []
@@ -213,6 +220,7 @@ def search(
     if results and use_cache:
         _write_cache(cache_file, query, results)
 
+    progress.log("search", f"{query!r} -> {len(results)} results")
     return results
 
 
@@ -262,7 +270,6 @@ async def search_many(
         if isinstance(items, list) and items:
             normalized_batches.append(items)
 
-    # Interleave batches round-robin so page enrichment covers every query topic
     seen_urls: Set[str] = set()
     merged: List[Dict[str, str]] = []
     max_len = max((len(b) for b in normalized_batches), default=0)

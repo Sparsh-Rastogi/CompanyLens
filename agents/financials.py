@@ -1,8 +1,8 @@
 """Agent IV: Financials.
 
 - Public company: pulls price, market cap, revenue, exchange, and price history from yfinance,
-  plus search + Groq for IPO details (and revenue fallback).
-- Private company: sets is_public=False and searches for funding rounds, investors, and valuation.
+  plus focused search for IPO details and revenue fallback.
+- Private company: runs dedicated passes for funding/valuation and revenue/IPO filings.
 """
 
 from __future__ import annotations
@@ -13,18 +13,30 @@ from typing import Any, Dict, List, Optional
 
 import config
 import llm
-from schema import Claim, Entity, Financials, PrivateFinancialsExtraction, Source
+from schema import (
+    Claim,
+    Entity,
+    Financials,
+    FundingExtraction,
+    RevenueIpoExtraction,
+    Source,
+)
 import search
 
-SYSTEM_PROMPT = """
-You are Agent IV (Financials) in a company research pipeline.
-Extract ONLY the financial facts supported by the provided search results:
-- revenue_latest: Latest reported annual or quarterly revenue with period/year (e.g. "$3.6B in FY2024").
-- ipo: IPO date, offering price, and exchange if the company went public.
+FUNDING_SYSTEM_PROMPT = """
+You are Agent IV-A (Funding & Valuation) in a company research pipeline.
+Extract ONLY funding rounds and valuation facts supported by the provided search results:
 - funding_rounds: List of funding rounds as Claims (e.g. "Series F: $375M led by Lone Pine Capital in Dec 2021").
-- valuation: Latest known valuation with year/context (e.g. "$7.5B in Dec 2021").
+- valuation: Latest known valuation with date/context (e.g. "$7.5B in Dec 2021").
+Return null / [] if unavailable.
+""".strip()
 
-Never guess numbers or recall stock metrics from memory. Return null / [] if unavailable.
+REVENUE_IPO_SYSTEM_PROMPT = """
+You are Agent IV-B (Revenue & IPO) in a company research pipeline.
+Extract ONLY revenue and IPO facts supported by the provided search results:
+- revenue_latest: Latest reported annual or half-year revenue with period/year.
+- ipo: IPO date, offering price/size, exchange, or active IPO filing status if present.
+Return null if unavailable.
 """.strip()
 
 
@@ -87,13 +99,7 @@ def _fetch_yfinance_data(ticker: str) -> Dict[str, Any]:
     except Exception:
         price_history = []
 
-    has_market_data = any(
-        [
-            price is not None,
-            market_cap is not None,
-            len(price_history) > 0,
-        ]
-    )
+    has_market_data = any([price is not None, market_cap is not None, len(price_history) > 0])
 
     return {
         "has_market_data": has_market_data,
@@ -117,12 +123,96 @@ def _dedupe_sources(sources: List[Source]) -> List[Source]:
     return out
 
 
+async def _run_funding(
+    entity: Entity,
+    conflict_note: Optional[str],
+    semaphore: Optional[asyncio.Semaphore],
+) -> FundingExtraction:
+    queries = [
+        f"{entity.name} funding rounds investors Series",
+        f"{entity.name} valuation latest round",
+    ]
+    results = await search.search_many(
+        queries,
+        max_results=config.MAX_SEARCH_RESULTS,
+        enrich_pages=True,
+        max_scrape_pages=3,
+    )
+    if not results:
+        return FundingExtraction()
+
+    allowed_urls = search.collect_urls(results)
+    title_by_url = {r["url"]: r["title"] for r in results}
+    conflict_block = f"\nCRITIC NOTE:\n{conflict_note}\n" if conflict_note else ""
+    prompt = (
+        f"Company: {entity.name}\n"
+        f"{conflict_block}\n"
+        f"Search results:\n{search.format_results_for_prompt(results)}\n\n"
+        "Extract FundingExtraction JSON."
+    )
+    return await llm.ask(
+        system=FUNDING_SYSTEM_PROMPT,
+        prompt=prompt,
+        schema=FundingExtraction,
+        allowed_urls=allowed_urls,
+        model=config.EXTRACTION_MODEL,
+        semaphore=None,
+        title_by_url=title_by_url,
+    )
+
+
+async def _run_revenue_ipo(
+    entity: Entity,
+    is_public: bool,
+    conflict_note: Optional[str],
+    semaphore: Optional[asyncio.Semaphore],
+) -> RevenueIpoExtraction:
+    if is_public and entity.ticker:
+        queries = [
+            f"{entity.name} {entity.ticker} IPO date price exchange",
+            f"{entity.name} latest annual revenue",
+        ]
+    else:
+        queries = [
+            f"{entity.name} latest annual revenue financial results",
+            f"{entity.name} IPO filing DRHP date",
+        ]
+    results = await search.search_many(
+        queries,
+        max_results=config.MAX_SEARCH_RESULTS,
+        enrich_pages=True,
+        max_scrape_pages=2,
+    )
+    if not results:
+        return RevenueIpoExtraction()
+
+    allowed_urls = search.collect_urls(results)
+    title_by_url = {r["url"]: r["title"] for r in results}
+    conflict_block = f"\nCRITIC NOTE:\n{conflict_note}\n" if conflict_note else ""
+    prompt = (
+        f"Company: {entity.name}\n"
+        f"Ticker: {entity.ticker or 'None (private)'}\n"
+        f"{conflict_block}\n"
+        f"Search results:\n{search.format_results_for_prompt(results)}\n\n"
+        "Extract RevenueIpoExtraction JSON."
+    )
+    return await llm.ask(
+        system=REVENUE_IPO_SYSTEM_PROMPT,
+        prompt=prompt,
+        schema=RevenueIpoExtraction,
+        allowed_urls=allowed_urls,
+        model=config.FAST_MODEL,
+        semaphore=None,
+        title_by_url=title_by_url,
+    )
+
+
 async def run(
     entity: Entity,
     conflict_note: Optional[str] = None,
     semaphore: Optional[asyncio.Semaphore] = None,
 ) -> Financials:
-    """Gather public stock metrics via yfinance or private funding/valuation via search."""
+    """Gather public stock metrics via yfinance or private funding/valuation via dedicated searches."""
     today_iso = date.today().isoformat()
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -135,49 +225,20 @@ async def run(
 
     is_public = bool(entity.ticker and yf_data.get("has_market_data"))
 
-    if is_public and entity.ticker:
-        queries = [
-            f"{entity.name} {entity.ticker} IPO date price exchange",
-            f"{entity.name} latest annual revenue",
-        ]
+    if is_public:
+        rev_res = await _run_revenue_ipo(entity, True, conflict_note, semaphore)
+        funding = FundingExtraction()
     else:
-        queries = [
-            f"{entity.name} funding rounds investors",
-            f"{entity.name} valuation revenue",
-        ]
-
-    results = await search.search_many(
-        queries,
-        max_results=config.MAX_SEARCH_RESULTS,
-        enrich_pages=True,
-        max_scrape_pages=3,
-    )
-    extracted = PrivateFinancialsExtraction()
-    if results:
-        allowed_urls = search.collect_urls(results)
-        title_by_url = {r["url"]: r["title"] for r in results}
-        conflict_block = (
-            f"\nCRITIC REVIEW NOTE:\n{conflict_note}\n" if conflict_note else ""
+        funding_res, rev_res_raw = await asyncio.gather(
+            _run_funding(entity, conflict_note, semaphore),
+            _run_revenue_ipo(entity, False, conflict_note, semaphore),
+            return_exceptions=True,
         )
-        prompt = (
-            f"Company: {entity.name}\n"
-            f"Publicly traded ticker: {entity.ticker or 'None (private)'}\n"
-            f"{conflict_block}\n"
-            f"Search results:\n{search.format_results_for_prompt(results)}\n\n"
-            "Extract financial claims into PrivateFinancialsExtraction JSON."
-        )
-        extracted = await llm.ask(
-            system=SYSTEM_PROMPT,
-            prompt=prompt,
-            schema=PrivateFinancialsExtraction,
-            allowed_urls=allowed_urls,
-            model=config.SMART_MODEL,
-            semaphore=semaphore,
-            title_by_url=title_by_url,
-        )
+        funding = funding_res if isinstance(funding_res, FundingExtraction) else FundingExtraction()
+        rev_res = rev_res_raw if isinstance(rev_res_raw, RevenueIpoExtraction) else RevenueIpoExtraction()
 
     all_sources: List[Source] = []
-    revenue_claim = extracted.revenue_latest
+    revenue_claim = rev_res.revenue_latest
 
     if is_public and entity.ticker:
         yf_url = f"https://finance.yahoo.com/quote/{entity.ticker}"
@@ -196,7 +257,7 @@ async def run(
                 sources=[yf_source],
             )
 
-    for claim in [revenue_claim, extracted.ipo, extracted.valuation, *extracted.funding_rounds]:
+    for claim in [revenue_claim, rev_res.ipo, funding.valuation, *funding.funding_rounds]:
         if claim is not None:
             all_sources.extend(claim.sources)
 
@@ -208,9 +269,9 @@ async def run(
         price=yf_data.get("price") if is_public else None,
         market_cap=yf_data.get("market_cap") if is_public else None,
         revenue_latest=revenue_claim,
-        ipo=extracted.ipo,
-        funding_rounds=extracted.funding_rounds,
-        valuation=extracted.valuation,
+        ipo=rev_res.ipo,
+        funding_rounds=funding.funding_rounds,
+        valuation=funding.valuation,
         price_history=yf_data.get("price_history", []) if is_public else [],
         sources=_dedupe_sources(all_sources),
         as_of=now_iso,

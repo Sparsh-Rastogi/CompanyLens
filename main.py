@@ -11,46 +11,54 @@ import argparse
 import asyncio
 from pathlib import Path
 import sys
+import time
+from typing import Any, Coroutine, TypeVar
 
-import config
 from agents import assembler, business, financials, news, profile, resolver
+import progress
 import renderer
+
+T = TypeVar("T")
+
+
+async def _timed_agent(name: str, coro: Coroutine[Any, Any, T]) -> T:
+    t0 = time.monotonic()
+    progress.log("agent", f"{name} started")
+    try:
+        res = await coro
+        progress.log("agent", f"{name} completed in {time.monotonic() - t0:.1f}s")
+        return res
+    except Exception as exc:
+        progress.log("agent", f"{name} failed after {time.monotonic() - t0:.1f}s: {exc}")
+        raise
 
 
 async def run(company_name: str, output_root: Path | None = None) -> Path:
     """Run the full multi-agent pipeline for a company and write the static site."""
-    sem = asyncio.Semaphore(config.MAX_CONCURRENT_LLM_CALLS)
+    total_t0 = time.monotonic()
 
-    print(f"[0/3] Resolving company entity for: {company_name!r}...")
-    entity = await resolver.run(company_name, semaphore=sem)
+    progress.log("0/3", f"Resolving company entity for {company_name!r}...")
+    entity = await resolver.run(company_name)
     ticker_label = f" | Ticker: {entity.ticker}" if entity.ticker else " | Private"
-    print(f"      -> {entity.name}{ticker_label}")
-    print(f"      -> {entity.description}")
+    progress.log("0/3", f"Resolved -> {entity.name}{ticker_label} ({entity.description})")
 
-    print("[1/3] Running Profile, Business, News, and Financials agents in parallel...")
+    progress.log("1/3", "Running Profile, Business, News, and Financials agents in parallel...")
     results = await asyncio.gather(
-        profile.run(entity, semaphore=sem),
-        business.run(entity, semaphore=sem),
-        news.run(entity, semaphore=sem),
-        financials.run(entity, semaphore=sem),
+        _timed_agent("Profile", profile.run(entity)),
+        _timed_agent("Business", business.run(entity)),
+        _timed_agent("News", news.run(entity)),
+        _timed_agent("Financials", financials.run(entity)),
         return_exceptions=True,
     )
 
-    agent_labels = ("Profile", "Business", "News", "Financials")
-    for label, res in zip(agent_labels, results):
-        if isinstance(res, Exception):
-            print(f"      [warn] {label} agent failed: {res}")
-        else:
-            print(f"      [ok]   {label} agent completed")
-
-    print("[2/3] Assembling report & running critic checks...")
-    report = await assembler.run(entity, results, semaphore=sem)
+    progress.log("2/3", "Assembling report & running critic checks...")
+    report = await assembler.run(entity, results)
     if report.warnings:
-        print(f"      -> {len(report.warnings)} warning(s) noted by critic")
+        progress.log("2/3", f"{len(report.warnings)} warning(s) noted by critic")
 
-    print("[3/3] Rendering static website...")
+    progress.log("3/3", "Rendering static website...")
     index_path = renderer.write(report, output_root=output_root)
-    print(f"Done: open {index_path}")
+    progress.log("done", f"Completed in {time.monotonic() - total_t0:.1f}s -> {index_path}")
     return index_path
 
 

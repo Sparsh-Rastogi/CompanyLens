@@ -120,6 +120,58 @@ class PrivateFinancialsExtraction(BaseModel):
     valuation: Optional[Claim] = None
 
 
+class ProfileFactsExtraction(BaseModel):
+    """Focused extraction schema for company history, HQ, size, and parent."""
+
+    founded: Optional[Claim] = None
+    origin_story: Optional[Claim] = None
+    headquarters: Optional[Claim] = None
+    parent_company: Optional[Claim] = None
+    employee_count: Optional[Claim] = None
+
+
+class ProfileLeadershipExtraction(BaseModel):
+    """Focused extraction schema for CEO, founders, and executive team."""
+
+    ceo: Optional[Claim] = None
+    founders: List[Person] = Field(default_factory=list)
+    leadership_team: List[Person] = Field(default_factory=list)
+
+
+class BusinessOverviewExtraction(BaseModel):
+    """Focused extraction schema for summary, business model, and industries."""
+
+    summary: Optional[Claim] = None
+    business_model: Optional[Claim] = None
+    industries: List[str] = Field(default_factory=list)
+
+
+class ProductsExtraction(BaseModel):
+    """Focused extraction schema for products and new releases."""
+
+    products: List[Product] = Field(default_factory=list)
+
+
+class CompetitorsExtraction(BaseModel):
+    """Focused extraction schema for competitors and differentiation."""
+
+    competitors: List[Competitor] = Field(default_factory=list)
+
+
+class FundingExtraction(BaseModel):
+    """Focused extraction schema for private funding rounds and valuation."""
+
+    funding_rounds: List[Claim] = Field(default_factory=list)
+    valuation: Optional[Claim] = None
+
+
+class RevenueIpoExtraction(BaseModel):
+    """Focused extraction schema for latest revenue and IPO details."""
+
+    revenue_latest: Optional[Claim] = None
+    ipo: Optional[Claim] = None
+
+
 class CriticReview(BaseModel):
     """Optional LLM critic check output used by Agent V."""
 

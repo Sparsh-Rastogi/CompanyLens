@@ -1,4 +1,4 @@
-"""Groq LLM helper: JSON mode, URL verification, Pydantic validation, and retry."""
+"""Groq LLM helper: JSON mode, URL verification, Pydantic validation, per-model throttling, and live logs."""
 
 from __future__ import annotations
 
@@ -6,12 +6,14 @@ import asyncio
 from datetime import date
 import json
 import re
+import time
 from typing import Any, Dict, List, Optional, Set, Type, TypeVar
 
 from groq import AsyncGroq, RateLimitError
 from pydantic import BaseModel, ValidationError
 
 import config
+import progress
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -26,7 +28,7 @@ STRICT RULES:
 """.strip()
 
 _client: Optional[AsyncGroq] = None
-_default_semaphore: Optional[asyncio.Semaphore] = None
+_model_semaphores: Dict[str, asyncio.Semaphore] = {}
 
 
 def get_client() -> AsyncGroq:
@@ -37,16 +39,16 @@ def get_client() -> AsyncGroq:
             "GROQ_API_KEY is missing. Add it to your .env file (see .env.example)."
         )
     if _client is None:
-        _client = AsyncGroq(api_key=config.GROQ_API_KEY)
+        _client = AsyncGroq(api_key=config.GROQ_API_KEY, timeout=45.0)
     return _client
 
 
-def get_semaphore() -> asyncio.Semaphore:
-    """Return the module-level concurrency semaphore for Groq rate limits."""
-    global _default_semaphore
-    if _default_semaphore is None:
-        _default_semaphore = asyncio.Semaphore(config.MAX_CONCURRENT_LLM_CALLS)
-    return _default_semaphore
+def get_semaphore(model: Optional[str] = None) -> asyncio.Semaphore:
+    """Return a per-model concurrency semaphore so distinct model TPM buckets run concurrently."""
+    key = model or config.SMART_MODEL
+    if key not in _model_semaphores:
+        _model_semaphores[key] = asyncio.Semaphore(config.MAX_CONCURRENT_LLM_CALLS)
+    return _model_semaphores[key]
 
 
 def schema_json(schema: Type[BaseModel]) -> str:
@@ -133,7 +135,6 @@ def sanitize_payload(
             return cleaned_items
 
         if isinstance(node, dict):
-            # If this object represents a Claim / sourced entity (has a "sources" key)
             has_sources_key = "sources" in node
             out: Dict[str, Any] = {}
             for k, v in node.items():
@@ -143,8 +144,6 @@ def sanitize_payload(
                     out[k] = _walk(v)
 
             if has_sources_key:
-                # Top-level wrappers (e.g. Financials) can have empty sources while holding other fields;
-                # only drop Claim / Person / Product / Competitor / NewsItem objects!
                 is_sourced_claim_node = any(
                     key in out
                     for key in ("value", "headline", "how_they_differ", "role", "description")
@@ -173,7 +172,7 @@ def _extract_retry_after(exc: Exception) -> Optional[float]:
     if retry_after is None:
         return None
     try:
-        return float(retry_after)
+        return min(float(retry_after) + 0.5, 90.0)
     except (TypeError, ValueError):
         return None
 
@@ -182,45 +181,121 @@ async def _call_groq_with_backoff(
     messages: List[Dict[str, str]],
     model: str,
     semaphore: asyncio.Semaphore,
+    label: str,
 ) -> str:
     client = get_client()
     delay = config.LLM_INITIAL_BACKOFF_SECONDS
+    current_model = model
+    tried_models: Set[str] = {model}
+
+    def _model_max_tokens(m: str) -> int:
+        # Qwen on Groq free tier enforces a 1,000 OTPM limit; reasoning models (gpt-oss) need headroom.
+        return 850 if "qwen" in m.lower() else 3000
+
+    max_tokens = _model_max_tokens(current_model)
+
+    def _next_fallback() -> Optional[str]:
+        candidates = [config.FAST_MODEL, config.EXTRACTION_MODEL, config.SMART_MODEL]
+        for cand in candidates:
+            if cand and cand not in tried_models:
+                tried_models.add(cand)
+                return cand
+        return None
 
     for attempt in range(config.LLM_MAX_RETRIES + 1):
         try:
-            async with semaphore:
+            active_sem = get_semaphore(current_model) if current_model != model else semaphore
+            async with active_sem:
                 if config.LLM_MIN_DELAY_SECONDS > 0:
                     await asyncio.sleep(config.LLM_MIN_DELAY_SECONDS)
+                t0 = time.monotonic()
+                progress.log("llm", f"{label} -> {current_model}")
                 completion = await client.chat.completions.create(
-                    model=model,
+                    model=current_model,
                     messages=messages,
                     temperature=config.LLM_TEMPERATURE,
+                    max_tokens=max_tokens,
                     response_format={"type": "json_object"},
                 )
-            content = completion.choices[0].message.content or ""
-            return content
+                elapsed = time.monotonic() - t0
+                progress.log("llm", f"{label} <- ok ({elapsed:.1f}s)")
+            return completion.choices[0].message.content or ""
         except RateLimitError as exc:
             if attempt >= config.LLM_MAX_RETRIES:
+                progress.log("llm", f"{label} FAILED after {attempt} rate-limit retries: {exc}")
                 raise
+            err_str = str(exc).lower()
             wait_for = _extract_retry_after(exc) or delay
+            if "otpm" in err_str or "output tokens per minute" in err_str:
+                fallback = _next_fallback()
+                if fallback:
+                    progress.log(
+                        "llm",
+                        f"{label} hit OTPM cap on {current_model}; failing over to {fallback}",
+                    )
+                    current_model = fallback
+                    max_tokens = _model_max_tokens(current_model)
+                    await asyncio.sleep(1.0)
+                    continue
+                max_tokens = max(500, int(max_tokens * 0.7))
+            elif wait_for > 15.0:
+                fallback = _next_fallback()
+                if fallback:
+                    progress.log(
+                        "llm",
+                        f"{label} rate-limited on {current_model} (wait {wait_for:.0f}s); failing over to {fallback}",
+                    )
+                    current_model = fallback
+                    max_tokens = _model_max_tokens(current_model)
+                    await asyncio.sleep(1.0)
+                    continue
+            progress.log(
+                "llm",
+                f"{label} rate-limited (429) on {current_model}; sleeping {wait_for:.1f}s (retry {attempt + 1}/{config.LLM_MAX_RETRIES})",
+            )
             await asyncio.sleep(wait_for)
-            delay *= 2
+            delay = min(delay * 2, 45.0)
         except Exception as exc:
             status_code = getattr(exc, "status_code", None)
+            if status_code == 400 and "json_validate_failed" in str(exc).lower() and attempt < config.LLM_MAX_RETRIES:
+                max_tokens = max(max_tokens, 4000)
+                fallback = _next_fallback()
+                if fallback:
+                    progress.log(
+                        "llm",
+                        f"{label} hit json_validate_failed on {current_model}; failing over to {fallback}",
+                    )
+                    current_model = fallback
+                    max_tokens = _model_max_tokens(current_model)
+                else:
+                    progress.log("llm", f"{label} hit json_validate_failed; retrying with higher max_tokens")
+                await asyncio.sleep(0.5)
+                continue
             if status_code == 413 and attempt < config.LLM_MAX_RETRIES:
-                # Trim the largest user message when hitting a per-request TPM cap
                 for msg in messages:
-                    if msg.get("role") == "user" and len(msg.get("content", "")) > 4000:
-                        msg["content"] = msg["content"][: int(len(msg["content"]) * 0.7)] + "\n[truncated for token limit]"
+                    if msg.get("role") == "user" and len(msg.get("content", "")) > 3000:
+                        msg["content"] = (
+                            msg["content"][: int(len(msg["content"]) * 0.65)]
+                            + "\n[truncated for token limit]"
+                        )
                 wait_for = _extract_retry_after(exc) or delay
+                progress.log(
+                    "llm",
+                    f"{label} payload too large (413); trimmed prompt, sleeping {wait_for:.1f}s",
+                )
                 await asyncio.sleep(wait_for)
-                delay *= 2
+                delay = min(delay * 2, 30.0)
                 continue
             if status_code in {429, 500, 502, 503, 504} and attempt < config.LLM_MAX_RETRIES:
                 wait_for = _extract_retry_after(exc) or delay
+                progress.log(
+                    "llm",
+                    f"{label} HTTP {status_code} on {model}; sleeping {wait_for:.1f}s (retry {attempt + 1}/{config.LLM_MAX_RETRIES})",
+                )
                 await asyncio.sleep(wait_for)
-                delay *= 2
+                delay = min(delay * 2, 45.0)
                 continue
+            progress.log("llm", f"{label} error: {exc}")
             raise
     raise RuntimeError("Exceeded maximum Groq retries")
 
@@ -234,12 +309,11 @@ async def ask(
     semaphore: Optional[asyncio.Semaphore] = None,
     title_by_url: Optional[Dict[str, str]] = None,
 ) -> T:
-    """Call Groq in JSON mode, sanitize URLs against allowed_urls, and validate via Pydantic.
-
-    Retries once if JSON parsing or Pydantic validation fails, feeding the error back.
-    """
+    """Call Groq in JSON mode, sanitize URLs against allowed_urls, and validate via Pydantic."""
     chosen_model = model or config.SMART_MODEL
-    sem = semaphore or get_semaphore()
+    # When callers pass a shared semaphore, still isolate per-model buckets when semaphore is None
+    sem = semaphore or get_semaphore(chosen_model)
+    label = schema.__name__
 
     full_system = (
         f"{system.strip()}\n\n"
@@ -253,7 +327,7 @@ async def ask(
 
     last_error: Optional[Exception] = None
     for parse_attempt in range(2):
-        raw_reply = await _call_groq_with_backoff(messages, chosen_model, sem)
+        raw_reply = await _call_groq_with_backoff(messages, chosen_model, sem, label)
         cleaned_text = _strip_code_fences(raw_reply)
         try:
             parsed = json.loads(cleaned_text)
@@ -266,6 +340,7 @@ async def ask(
         except (json.JSONDecodeError, ValidationError) as exc:
             last_error = exc
             if parse_attempt == 0:
+                progress.log("llm", f"{label} JSON/schema validation retry: {str(exc)[:120]}")
                 messages.append({"role": "assistant", "content": raw_reply})
                 messages.append(
                     {

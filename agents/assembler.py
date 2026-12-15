@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import config
 import llm
+import progress
 from agents import business as business_agent
 from agents import financials as financials_agent
 from agents import news as news_agent
@@ -134,7 +135,15 @@ def run_rule_checks(report: Report, today: Optional[date] = None) -> Tuple[List[
     business = report.business
     financials = report.financials
 
-    # 1. CEO consistency check (Profile.ceo vs leadership_team & News)
+    # 1. CEO consistency & completeness check
+    if profile and profile.ceo is None and not profile.founders:
+        conflicts.append(
+            (
+                "profile",
+                "CEO and founders are missing from Profile; re-run profile research focusing on CEO and founders.",
+            )
+        )
+
     if profile and profile.ceo:
         ceo_name = _normalize_name(profile.ceo.value)
         for member in profile.leadership_team:
@@ -333,7 +342,8 @@ async def run(
 
     if enable_llm_critic and config.GROQ_API_KEY:
         try:
-            critic_review = await _run_llm_critic(report, semaphore=semaphore)
+            progress.log("critic", "Running LLM cross-section consistency review...")
+            critic_review = await _run_llm_critic(report, semaphore=None)
             for item in critic_review.conflicts:
                 agent_key = (item.get("agent") or "").strip().lower()
                 reason = (item.get("reason") or "").strip()
@@ -342,8 +352,8 @@ async def run(
             for w in critic_review.warnings:
                 if w and w not in warnings:
                     warnings.append(w)
-        except Exception:
-            pass
+        except Exception as exc:
+            progress.log("critic", f"LLM critic skipped: {exc}")
 
     # Retry each conflicting agent at most once
     runners: Dict[str, Callable[..., Any]] = {
@@ -358,6 +368,7 @@ async def run(
         if agent_key in retried or agent_key not in runners:
             continue
         retried.add(agent_key)
+        progress.log("critic", f"Retrying {agent_key}: {reason}")
         try:
             updated = await runners[agent_key](
                 entity,

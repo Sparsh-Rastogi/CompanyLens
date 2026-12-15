@@ -92,29 +92,29 @@ def _write_landing_page(output_root: Path) -> None:
   <title>CompanyLens Reports</title>
   <style>
     :root {{
-      --bg: #f5f7fa;
+      --bg: #fafafa;
       --surface: #ffffff;
-      --text: #0f172a;
-      --muted: #64748b;
-      --border: #e2e8f0;
-      --accent: #0f766e;
-      --badge-pub-bg: #ccfbf1;
-      --badge-pub-fg: #0f766e;
-      --badge-priv-bg: #f1f5f9;
-      --badge-priv-fg: #334155;
+      --text: #09090b;
+      --muted: #71717a;
+      --border: #e4e4e7;
+      --accent: #09090b;
+      --badge-pub-bg: #09090b;
+      --badge-pub-fg: #ffffff;
+      --badge-priv-bg: #f4f4f5;
+      --badge-priv-fg: #27272a;
     }}
     @media (prefers-color-scheme: dark) {{
       :root {{
-        --bg: #0b0f17;
-        --surface: #121826;
-        --text: #f8fafc;
-        --muted: #94a3b8;
-        --border: #1e293b;
-        --accent: #2dd4bf;
-        --badge-pub-bg: rgba(45, 212, 191, 0.14);
-        --badge-pub-fg: #5eead4;
-        --badge-priv-bg: #1e293b;
-        --badge-priv-fg: #cbd5e1;
+        --bg: #09090b;
+        --surface: #111113;
+        --text: #fafafa;
+        --muted: #a1a1aa;
+        --border: #27272a;
+        --accent: #fafafa;
+        --badge-pub-bg: #fafafa;
+        --badge-pub-fg: #09090b;
+        --badge-priv-bg: #18181b;
+        --badge-priv-fg: #d4d4d8;
       }}
     }}
     * {{ box-sizing: border-box; }}

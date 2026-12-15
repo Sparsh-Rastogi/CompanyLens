@@ -1,8 +1,4 @@
-"""Web scraping and Wikipedia enrichment helpers for CompanyLens.
-
-Fetches full article/page text (including Wikipedia infoboxes) for top search
-results so agents are never limited to short 200-char search snippets.
-"""
+"""Web scraping and Wikipedia enrichment helpers for CompanyLens."""
 
 from __future__ import annotations
 
@@ -12,15 +8,30 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Dict, List, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 from bs4 import BeautifulSoup
 import httpx
 
 import config
+import progress
 
 _USER_AGENT = "CompanyLens/1.0 (https://github.com/companylens; research-bot)"
 _SKIP_EXTENSIONS = (".pdf", ".zip", ".png", ".jpg", ".jpeg", ".gif", ".mp4", ".svg")
+_SKIP_HOSTS = (
+    "linkedin.com",
+    "www.linkedin.com",
+    "in.linkedin.com",
+    "zoominfo.com",
+    "www.zoominfo.com",
+    "facebook.com",
+    "www.facebook.com",
+    "instagram.com",
+    "twitter.com",
+    "x.com",
+    "glassdoor.com",
+    "www.glassdoor.com",
+)
 
 
 def _pages_cache_dir() -> Path:
@@ -78,8 +89,18 @@ def _truncate_text(text: str, limit: int) -> str:
     return text[: max(0, limit - 3)].rstrip() + "..."
 
 
+def _should_skip_url(url: str) -> bool:
+    clean = (url or "").strip()
+    if not clean.startswith(("http://", "https://")):
+        return True
+    if clean.lower().split("?")[0].endswith(_SKIP_EXTENSIONS):
+        return True
+    host = (urlparse(clean).hostname or "").lower()
+    return any(host == blocked or host.endswith("." + blocked) for blocked in _SKIP_HOSTS)
+
+
 def _fetch_html(url: str) -> Optional[str]:
-    """Fetch HTML using curl_cffi (Chrome TLS impersonation) with httpx fallback."""
+    """Fetch HTML using curl_cffi (Chrome TLS impersonation) with fast timeout."""
     timeout = config.SCRAPE_TIMEOUT_SECONDS
     try:
         from curl_cffi import requests as cf_requests
@@ -92,6 +113,7 @@ def _fetch_html(url: str) -> Optional[str]:
         )
         if resp.status_code == 200 and "html" in (resp.headers.get("content-type") or "").lower():
             return resp.text
+        return None
     except Exception:
         pass
 
@@ -122,7 +144,6 @@ def extract_readable_text(html: str, max_chars: int = config.MAX_PAGE_CHARS) -> 
 
     parts: List[str] = []
 
-    # Meta description often summarizes company facts concisely
     meta_desc = soup.find("meta", attrs={"name": "description"}) or soup.find(
         "meta", attrs={"property": "og:description"}
     )
@@ -131,7 +152,6 @@ def extract_readable_text(html: str, max_chars: int = config.MAX_PAGE_CHARS) -> 
         if desc:
             parts.append(f"Summary: {desc}")
 
-    # Extract Wikipedia-style infobox key/value rows before stripping layout tags
     infobox = soup.select_one("table.infobox")
     if infobox is not None:
         info_lines: List[str] = []
@@ -144,9 +164,8 @@ def extract_readable_text(html: str, max_chars: int = config.MAX_PAGE_CHARS) -> 
                 if key and val:
                     info_lines.append(f"{key}: {val}")
         if info_lines:
-            parts.append("Infobox: " + " | ".join(info_lines[:18]))
+            parts.append("Infobox: " + " | ".join(info_lines[:16]))
 
-    # Remove non-content boilerplate
     for tag in soup(["script", "style", "noscript", "svg", "nav", "footer", "aside", "header", "form"]):
         tag.decompose()
 
@@ -155,9 +174,7 @@ def extract_readable_text(html: str, max_chars: int = config.MAX_PAGE_CHARS) -> 
     body_chunks: List[str] = []
     for elem in main_node.find_all(["h1", "h2", "h3", "p", "li"]):
         line = _clean_whitespace(elem.get_text(" ", strip=True))
-        if len(line) < 25:
-            continue
-        if line in seen_lines:
+        if len(line) < 25 or line in seen_lines:
             continue
         seen_lines.add(line)
         body_chunks.append(line)
@@ -178,9 +195,7 @@ def fetch_page_text(
 ) -> str:
     """Fetch and extract clean text from a web page, using disk cache."""
     clean_url = (url or "").strip()
-    if not clean_url.startswith(("http://", "https://")):
-        return ""
-    if clean_url.lower().split("?")[0].endswith(_SKIP_EXTENSIONS):
+    if _should_skip_url(clean_url):
         return ""
 
     if use_cache:
@@ -209,13 +224,14 @@ def fetch_wikipedia_result(company_name: str, use_cache: bool = True) -> Optiona
             timeout=config.SCRAPE_TIMEOUT_SECONDS,
             headers={"User-Agent": _USER_AGENT},
         ) as client:
+            sr_query = query if len(query.split()) >= 2 else f"{query} company"
             resp = client.get(
                 "https://en.wikipedia.org/w/api.php",
                 params={
                     "action": "query",
                     "list": "search",
-                    "srsearch": f"{query} company",
-                    "srlimit": 3,
+                    "srsearch": sr_query,
+                    "srlimit": 5,
                     "format": "json",
                 },
             )
@@ -225,13 +241,24 @@ def fetch_wikipedia_result(company_name: str, use_cache: bool = True) -> Optiona
             if not hits:
                 return None
 
-            # Prefer title that directly includes the company name
             q_lower = query.lower()
-            chosen = hits[0]
-            for hit in hits:
-                if q_lower in (hit.get("title") or "").lower():
-                    chosen = hit
-                    break
+            q_words = [w for w in q_lower.split() if len(w) > 2]
+
+            def _score_hit(hit: Dict[str, str]) -> int:
+                t_lower = (hit.get("title") or "").lower()
+                s_text = BeautifulSoup(hit.get("snippet") or "", "html.parser").get_text(" ", strip=True).lower()
+                score = 0
+                if t_lower == q_lower:
+                    score += 100
+                if q_lower in t_lower:
+                    score += 50
+                if q_lower in s_text:
+                    score += 40
+                score += sum(5 for w in q_words if w in t_lower)
+                score += sum(2 for w in q_words if w in s_text)
+                return score
+
+            chosen = max(hits, key=_score_hit)
 
             title = chosen.get("title", "").strip()
             if not title:
@@ -242,6 +269,7 @@ def fetch_wikipedia_result(company_name: str, use_cache: bool = True) -> Optiona
             snippet = _truncate_text(_clean_whitespace(raw_snippet), config.MAX_SNIPPET_CHARS)
             if not page_text and not snippet:
                 return None
+            progress.log("scrape", f"Wikipedia hit: {title}")
             return {
                 "title": f"{title} - Wikipedia",
                 "url": wiki_url,
@@ -267,24 +295,30 @@ async def enrich_results(
     if not results or max_pages <= 0:
         return results
 
-    sem = asyncio.Semaphore(3)
+    sem = asyncio.Semaphore(6)
     enriched = [dict(item) for item in results]
 
     async def _scrape_item(item: Dict[str, str]) -> None:
-        if item.get("page_text"):
+        url = item.get("url", "")
+        if item.get("page_text") or _should_skip_url(url):
             return
         async with sem:
             text = await asyncio.to_thread(
                 fetch_page_text,
-                item.get("url", ""),
+                url,
                 max_chars=config.MAX_PAGE_CHARS,
                 use_cache=use_cache,
             )
             if text:
                 item["page_text"] = text
 
-    targets = [item for item in enriched if not item.get("page_text")][:max_pages]
+    targets = [
+        item for item in enriched
+        if not item.get("page_text") and not _should_skip_url(item.get("url", ""))
+    ][:max_pages]
+
     if targets:
+        progress.log("scrape", f"Enriching {len(targets)} page(s)...")
         await asyncio.gather(*[_scrape_item(item) for item in targets], return_exceptions=True)
 
     return enriched
