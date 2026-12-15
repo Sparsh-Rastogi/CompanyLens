@@ -1,0 +1,6 @@
+groq
+tavily-python
+ddgs
+pydantic
+yfinance
+python-dotenv
